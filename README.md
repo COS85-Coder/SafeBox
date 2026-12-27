@@ -2,7 +2,7 @@
 
 让 AI 在一份**副本**里改代码、跑测试。改完先独立验收，再由你看 diff 批准，才会写回真项目。
 
-![SafeBox demo: an agent deletes and rewrites files in the copy, the diff is reviewed, rollback leaves the project untouched, and a verified change is approved](assets/demo.gif)
+![SafeBox demo: an agent deletes and rewrites files in the copy, the diff is reviewed, rollback leaves the project untouched, and a verified change is approved](demo.gif)
 
 上面这段是一次真实运行的录屏：代理脚本删掉 `notes.md`、清空 `todo.py`，改动只留在副本里；看完 diff 后 `rollback`，原项目不动。后半段是一次通过验收、由人输入校验码后写回的修改。演示用的是 `local` 适配器，它只是复制文件夹，不是安全隔离。
 
