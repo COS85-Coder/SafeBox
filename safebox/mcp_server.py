@@ -22,6 +22,7 @@ from . import __version__
 from . import ledger as L
 from .errors import SafeBoxError
 from .gateway import Gateway, default_home
+from .policy import glob_match
 from .profiles import PROFILES
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -165,8 +166,10 @@ class McpServer:
         method = message["method"]
         if method == "initialize":
             wanted = params.get("protocolVersion")
+            # A list or object is simply not a supported version; answer with the newest one.
+            supported = isinstance(wanted, str) and wanted in PROTOCOLS
             result = {
-                "protocolVersion": wanted if wanted in PROTOCOLS else PROTOCOLS[0],
+                "protocolVersion": wanted if supported else PROTOCOLS[0],
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "safebox", "version": __version__},
                 "instructions": INSTRUCTIONS,
@@ -177,6 +180,9 @@ class McpServer:
             result = {"tools": [*TOOLS, *SESSION_TOOLS]}
         elif method == "tools/call":
             name = params.get("name")
+            # name must be a string first: a list or object cannot be looked up in the set of tools.
+            if not isinstance(name, str):
+                return _error(request_id, -32602, "tool name must be a string")
             if name not in {t["name"] for t in TOOLS} | SESSION_NAMES:
                 return _error(request_id, -32602, f"Unknown tool: {name}")
             arguments = params.get("arguments", {})
@@ -323,6 +329,25 @@ def _error(request_id, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
+def _protect_key(pattern: str) -> str:
+    return pattern.replace("\\", "/").rstrip("/").lower()
+
+
+def _check_reuse(gw: Gateway, task_id: str, protect) -> None:
+    """Refuse to reuse a session that does not already protect everything --protect asks for."""
+    if not protect:
+        return
+    existing = [p for p in gw.ledger.get_task(task_id)["config"].get("protected", []) if isinstance(p, str)]
+    known = {_protect_key(p) for p in existing}
+    missing = [p for p in protect if _protect_key(p) not in known and glob_match(_protect_key(p), existing) is None]
+    if missing:
+        raise SafeBoxError(
+            "SESSION_CONFIG_MISMATCH",
+            f"running session {task_id} does not protect {', '.join(missing)}; it was left unchanged. "
+            "Pass --new to start a separate session with these --protect paths, or drop them to reuse this one",
+        )
+
+
 def _open_session(gw: Gateway, args) -> str:
     """Pick the task to serve, or start one on --workspace."""
     if args.task:
@@ -338,6 +363,7 @@ def _open_session(gw: Gateway, args) -> str:
             if t["state"] == L.RUNNING and Path(t["workspace"]) == root and t["adapter"] == args.adapter
         ]
         if len(running) == 1 and not args.new:
+            _check_reuse(gw, running[0], args.protect)
             return running[0]
         return gw.init_task(
             root,

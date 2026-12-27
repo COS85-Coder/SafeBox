@@ -90,10 +90,12 @@ class Gateway:
         return snapshot["manifest"]
 
     @contextmanager
-    def _lock(self, task_id: str, wait: float = 5.0):
+    def _lock(self, task_id: str, wait: float = 5.0, *, must_exist: bool = True):
         """One operation per task, across processes. The OS drops the lock if the holder dies, which is
-        how a crash is told apart from work still in progress."""
-        self.ledger.get_task(task_id)
+        how a crash is told apart from work still in progress. init passes must_exist=False so it can
+        hold the lock before the task row exists."""
+        if must_exist:
+            self.ledger.get_task(task_id)
         handle = open(self.home / "locks" / f"{task_id}.lock", "a+b")
         deadline = time.monotonic() + wait
         try:
@@ -219,8 +221,10 @@ class Gateway:
             "gitignore": scan["gitignore"],
             "image": image,
         }
-        self.ledger.create_task(task_id, root, adapter, config, step_budget, ttl_seconds)
-        with self._lock(task_id):
+        # Hold the lock before the CREATED row appears, so a concurrent recover() sees the task as
+        # busy instead of marking this fresh init as interrupted.
+        with self._lock(task_id, must_exist=False):
+            self.ledger.create_task(task_id, root, adapter, config, step_budget, ttl_seconds)
             self.ledger.save_snapshot(task_id, "host_original", tree_hash(scan["files"]), scan["files"])
             self.ledger.append_event(
                 task_id,
