@@ -2,16 +2,26 @@
 
 Verify and approve are deliberately not tools. The agent can ask for a diff; only a human
 at a terminal can start verification or let changes out.
+
+Besides the six original tools, four session tools are offered: safebox_run, safebox_diff,
+safebox_rollback and safebox_commit. safebox_commit never writes the host: it reports what
+would be written and points to 'safebox verify' and 'safebox approve'.
+
+'python -m safebox.mcp_server' (or the 'safebox-mcp' script) starts this server. With
+--workspace it opens a session on that folder first, so a client can plug it in directly.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
+from pathlib import Path
 
 from . import __version__
+from . import ledger as L
 from .errors import SafeBoxError
-from .gateway import Gateway
+from .gateway import Gateway, default_home
 from .profiles import PROFILES
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -88,6 +98,44 @@ TOOLS = [
     ),
 ]
 
+SESSION_TOOLS = [
+    _tool(
+        "safebox_run",
+        "Run a predefined command inside the sandboxed copy and return its stdout/stderr plus a summary of "
+        "the file changes so far. There is no shell: no pipes, redirects or chaining. Profiles: "
+        + " | ".join(f"{p.name}: {p.summary}" for p in PROFILES.values()),
+        {
+            "profile": {"type": "string", "enum": sorted(PROFILES)},
+            "args": {"type": "array", "items": {"type": "string"}},
+            "timeout_seconds": {"type": "integer", "minimum": 1},
+        },
+        ["profile"],
+        destructiveHint=False,
+    ),
+    _tool(
+        "safebox_diff",
+        "Inspect the pending file changes in the sandbox: added, modified and deleted files, plus the patch. "
+        "The host workspace is not touched.",
+        {},
+        readOnlyHint=True,
+    ),
+    _tool(
+        "safebox_rollback",
+        "Discard this session and its sandbox changes. The host workspace stays as it was.",
+        {},
+        destructiveHint=True,
+    ),
+    _tool(
+        "safebox_commit",
+        "Ask to write the sandbox changes to the host workspace. This never writes anything: SafeBox only "
+        "lets changes out after a person runs 'safebox verify' and 'safebox approve' in a terminal. "
+        "The reply lists the pending changes and says so.",
+        {},
+        readOnlyHint=True,
+    ),
+]
+SESSION_NAMES = frozenset(t["name"] for t in SESSION_TOOLS)
+
 INSTRUCTIONS = (
     "You are working on an isolated copy of the user's project. Every call returns "
     "{ok, error_code, data, diagnostics, remaining_steps}; each call costs one step. "
@@ -126,12 +174,16 @@ class McpServer:
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = {"tools": [*TOOLS, *SESSION_TOOLS]}
         elif method == "tools/call":
             name = params.get("name")
-            if name not in {t["name"] for t in TOOLS}:
+            if name not in {t["name"] for t in TOOLS} | SESSION_NAMES:
                 return _error(request_id, -32602, f"Unknown tool: {name}")
-            envelope = self.gateway.call_tool(self.task_id, name, params.get("arguments", {}))
+            arguments = params.get("arguments", {})
+            if name in SESSION_NAMES:
+                envelope = self.session_tool(name, arguments)
+            else:
+                envelope = self.gateway.call_tool(self.task_id, name, arguments)
             result = {
                 "content": [{"type": "text", "text": json.dumps(envelope, ensure_ascii=False)}],
                 "structuredContent": envelope,
@@ -140,6 +192,107 @@ class McpServer:
         else:
             return _error(request_id, -32601, f"Method not found: {method}")
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+    # -- session tools ---------------------------------------------------------
+
+    def _envelope(self, ok, code, data, diagnostics) -> dict:
+        return {
+            "ok": ok,
+            "error_code": code,
+            "data": data,
+            "diagnostics": diagnostics,
+            "remaining_steps": self.gateway.ledger.get_task(self.task_id)["remaining_steps"],
+        }
+
+    def _record(self, name: str, args, envelope: dict) -> dict:
+        self.gateway.ledger.append_event(
+            self.task_id,
+            "tool_call",
+            tool=name,
+            args=args if isinstance(args, dict) else {"arguments": str(args)[:200]},
+            result=envelope,
+            ok=envelope["ok"],
+            error_code=envelope["error_code"],
+        )
+        return envelope
+
+    def session_tool(self, name: str, args) -> dict:
+        """The four safebox_* tools. Errors come back inside the envelope, like the original tools."""
+        try:
+            if not isinstance(args, dict):
+                raise SafeBoxError("INVALID_ARGS", "arguments must be an object")
+            if name == "safebox_run":
+                return self._session_run(args)
+            if args:
+                raise SafeBoxError("INVALID_ARGS", f"{name} takes no arguments")
+            if name == "safebox_diff":
+                return self._session_diff()
+            if name == "safebox_rollback":
+                return self._session_rollback()
+            return self._session_commit()
+        except SafeBoxError as exc:
+            return self._record(name, args, self._envelope(False, exc.code, exc.data, exc.message))
+
+    def _session_run(self, args: dict) -> dict:
+        run = self.gateway.call_tool(self.task_id, "run_command", args)
+        data = dict(run["data"]) if isinstance(run["data"], dict) else {"result": run["data"]}
+        try:
+            view = self.gateway.peek_diff(self.task_id)  # costs no extra step
+        except SafeBoxError:
+            view = None
+        if view is not None:
+            data["changes"] = self._summary_view(view)
+            data["changed_files"] = len(view["diff"]["changes"])
+        else:
+            data["changes"] = None
+        return self._record("safebox_run", args, self._envelope(run["ok"], run["error_code"], data, run["diagnostics"]))
+
+    def _session_diff(self) -> dict:
+        diff = self.gateway.call_tool(self.task_id, "get_diff", {})
+        return self._record("safebox_diff", {}, diff)
+
+    def _session_rollback(self) -> dict:
+        state = self.gateway.ledger.get_task(self.task_id)["state"]
+        restored = self.gateway.rollback(self.task_id)
+        data = {"task_id": self.task_id, "previous_state": state, "state": L.ROLLED_BACK, "restored": restored}
+        envelope = self._envelope(True, None, data, "session discarded; the host workspace was not changed by it")
+        return self._record("safebox_rollback", {}, envelope)
+
+    def _session_commit(self) -> dict:
+        task = self.gateway.ledger.get_task(self.task_id)
+        try:
+            view = self.gateway.peek_diff(self.task_id)
+            pending = {**self._summary_view(view), "patch": view["diff"]["text"][:8192]}
+        except SafeBoxError:
+            pending = None
+        data = {
+            "committed": False,
+            "task_id": self.task_id,
+            "state": task["state"],
+            "pending": pending,
+            "next": [f"safebox verify {self.task_id}", f"safebox approve {self.task_id}"],
+        }
+        envelope = self._envelope(
+            False,
+            "HUMAN_APPROVAL_REQUIRED",
+            data,
+            "Nothing was written. An MCP client cannot commit: a person has to run 'safebox verify' and then "
+            "'safebox approve' in a terminal, read the diff and type the check code.",
+        )
+        return self._record("safebox_commit", {}, envelope)
+
+    @staticmethod
+    def _summary_view(view: dict) -> dict:
+        diff = view["diff"]
+        return {
+            "added": diff["added"],
+            "modified": diff["modified"],
+            "deleted": diff["deleted"],
+            "binary": diff["binary"],
+            "not_committed": view["suppressed"],
+            "unsafe": view["unsafe"],
+            "warnings": view["warnings"],
+        }
 
     def serve(self, reader=None, writer=None) -> None:
         # Raw byte streams: no locale encoding and no \r\n translation on Windows.
@@ -168,3 +321,80 @@ class McpServer:
 
 def _error(request_id, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def _open_session(gw: Gateway, args) -> str:
+    """Pick the task to serve, or start one on --workspace."""
+    if args.task:
+        task = gw.ledger.get_task(args.task)
+        if task["state"] != L.RUNNING:
+            raise SafeBoxError("INVALID_STATE", f"task is {task['state']}; only a RUNNING task can be served")
+        return task["id"]
+    if args.workspace:
+        root = gw._workspace_root(args.workspace)
+        running = [
+            t["id"]
+            for t in gw.ledger.list_tasks()
+            if t["state"] == L.RUNNING and Path(t["workspace"]) == root and t["adapter"] == args.adapter
+        ]
+        if len(running) == 1 and not args.new:
+            return running[0]
+        return gw.init_task(
+            root,
+            checks=[{"profile": "python-test"}],
+            adapter=args.adapter,
+            protected=args.protect,
+        )
+    running = [t["id"] for t in gw.ledger.list_tasks() if t["state"] == L.RUNNING]
+    if len(running) != 1:
+        raise SafeBoxError(
+            "TASK_AMBIGUOUS",
+            f"{len(running)} running tasks; pass --task ID or --workspace PATH",
+        )
+    return running[0]
+
+
+def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    parser = argparse.ArgumentParser(
+        prog="safebox-mcp",
+        description="SafeBox MCP server over stdio (JSON-RPC 2.0, one message per line).",
+    )
+    parser.add_argument("--home", default=str(default_home()), help="data folder, default ~/.safebox")
+    parser.add_argument("--task", help="serve this task")
+    parser.add_argument("--workspace", help="project folder; opens a session on it (reuses a running one)")
+    parser.add_argument("--adapter", choices=("docker", "local"), default="docker")
+    parser.add_argument("--protect", action="append", default=[], help="path the agent may not change")
+    parser.add_argument("--new", action="store_true", help="always start a new session for --workspace")
+    args = parser.parse_args(argv)
+    if args.task and args.workspace:
+        parser.error("use either --task or --workspace")
+    gw = Gateway(Path(args.home))
+    try:
+        gw.recover()
+        try:
+            task_id = _open_session(gw, args)
+        except SafeBoxError as exc:
+            print(f"safebox-mcp: {exc}", file=sys.stderr)
+            return 2
+        task = gw.ledger.get_task(task_id)
+        print(f"safebox-mcp: serving task {task_id} ({task['adapter']}) on stdio", file=sys.stderr)
+        if task["adapter"] == "local":
+            print(
+                "safebox-mcp: local adapter is a copied folder, not a security boundary; use docker for untrusted code",
+                file=sys.stderr,
+            )
+        print(
+            f"safebox-mcp: changes reach the project only after 'safebox verify {task_id}' and 'safebox approve {task_id}'",
+            file=sys.stderr,
+        )
+        McpServer(gw, task_id).serve()
+        return 0
+    finally:
+        gw.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

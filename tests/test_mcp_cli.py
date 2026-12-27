@@ -66,7 +66,18 @@ def test_mcp_end_to_end(gw, start, home, project):
         client.raw(b'{"jsonrpc":"2.0","method":"notifications/initialized"}')  # no answer expected
         assert client.request("ping")["result"] == {}
         names = [t["name"] for t in client.request("tools/list")["result"]["tools"]]
-        assert names == ["list_files", "read_file", "patch_file", "run_command", "get_diff", "reset_workspace"]
+        assert names == [
+            "list_files",
+            "read_file",
+            "patch_file",
+            "run_command",
+            "get_diff",
+            "reset_workspace",
+            "safebox_run",
+            "safebox_diff",
+            "safebox_rollback",
+            "safebox_commit",
+        ]
 
         assert client.call("list_files")["data"]["total"] == 5
         assert "a - b" in client.call("read_file", path="calc.py")["data"]["content"]

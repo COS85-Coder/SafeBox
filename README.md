@@ -2,8 +2,12 @@
 
 让 AI 在一份**副本**里改代码、跑测试。改完先独立验收，再由你看 diff 批准，才会写回真项目。
 
+![SafeBox demo: an agent deletes and rewrites files in the copy, the diff is reviewed, rollback leaves the project untouched, and a verified change is approved](assets/demo.gif)
+
+上面这段是一次真实运行的录屏：代理脚本删掉 `notes.md`、清空 `todo.py`，改动只留在副本里；看完 diff 后 `rollback`，原项目不动。后半段是一次通过验收、由人输入校验码后写回的修改。演示用的是 `local` 适配器，它只是复制文件夹，不是安全隔离。
+
 - 只用 Python 3.10+ 标准库，没有运行时依赖
-- AI 通过 MCP 使用 6 个工具，没有 shell，也没有“提交”权限
+- AI 通过 MCP 使用原来的 6 个工具，外加 `safebox_run`、`safebox_diff`、`safebox_rollback`、`safebox_commit`；没有 shell，也没有“提交”权限
 - 任务状态和全部操作记录只存在一个 SQLite 文件里，可以离线回放
 
 ## 流程
@@ -75,6 +79,65 @@ safebox replay <任务ID>   # 离线回放
 ```
 
 只有一个进行中的任务时，不用写任务 ID。
+
+## 10 秒接到 MCP
+
+不用先 `init`。`python -m safebox.mcp_server --workspace <项目目录>`（安装后也可以用 `safebox-mcp`）会在这个目录上开一个会话，然后通过 stdio 提供 MCP。默认适配器是 Docker；没装 Docker 时加上 `--adapter local`。Windows 没装 Docker 时只能用这种本地副本，它防手滑，不防恶意代码。
+
+除了原来的 6 个工具，还有 4 个会话工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `safebox_run` | 在沙箱副本里跑预设命令，返回 stdout/stderr 和目前的文件改动摘要 |
+| `safebox_diff` | 查看还没写回的文件改动 |
+| `safebox_rollback` | 丢掉这个会话。原项目保持原样 |
+| `safebox_commit` | **不会写回。** 返回待写回的改动，并提示由人在终端运行 `safebox verify` 和 `safebox approve` |
+
+AI 仍然没有提交权限。`safebox_commit` 被调用时，宿主项目一个字节都不会变。
+
+Cursor（[MCP 文档](https://cursor.com/docs/context/mcp)），项目里的 `.cursor/mcp.json`：
+
+```json
+{
+  "mcpServers": {
+    "safebox": {
+      "command": "python",
+      "args": ["-m", "safebox.mcp_server", "--workspace", "/path/to/project", "--adapter", "local"]
+    }
+  }
+}
+```
+
+Claude Desktop（[接入本地 MCP 的说明](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers)），写进 `claude_desktop_config.json`：
+
+```json
+{
+  "mcpServers": {
+    "safebox": {
+      "command": "python",
+      "args": ["-m", "safebox.mcp_server", "--workspace", "/path/to/project", "--adapter", "local"]
+    }
+  }
+}
+```
+
+OpenCode（[官方 MCP 文档](https://opencode.ai/docs/mcp-servers/)）：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "safebox": {
+        "type": "local",
+        "command": ["python", "-m", "safebox.mcp_server", "--workspace", "/path/to/project", "--adapter", "local"]
+      }
+    }
+  }
+}
+```
+
+把 `python` 换成安装了 SafeBox 的那个解释器的完整路径。已经 `safebox init` 过的任务，仍然可以用 `python -m safebox mcp-serve --task <任务ID>`。
 
 ## 接到 AI 客户端
 
