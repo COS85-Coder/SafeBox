@@ -1,4 +1,4 @@
-# SafeBox v0.1
+# SafeBox v0.2
 
 让 AI 在一份**副本**里改代码、跑测试。改完先独立验收，再由你看 diff 批准，才会写回真项目。
 
@@ -33,6 +33,23 @@
 | `safebox/verifier.py` | 独立验收 |
 | `safebox/gateway.py` | 唯一能改状态、能写回项目的地方 |
 | `safebox/mcp_server.py`、`cli.py` | 给 AI 的入口、给你的入口 |
+| `safebox/mcp_bridge.py`、`bridge_translator.py` | 本地 MCP 桥（bash→PowerShell 翻译、三档权限、本机审批与审计） |
+| `safebox/bridge_gui.py`、`bridge_native_ui.py` | 单窗口原生桌面控制端（白瓷 / 暖纸 / 碧蓝三套浅色主题） |
+
+
+## 本地 MCP 桥与桌面端（v0.2 新增）
+
+除了代码沙箱，v0.2 新增了**本地 MCP 桥**，让云端或跨平台 AI 按标准 MCP 协议安全调用本机 Windows 环境（详细说明见 [`docs/LOCAL_MCP_BRIDGE.md`](docs/LOCAL_MCP_BRIDGE.md)）：
+
+- **4 个 MCP 工具**：`translate_command`（bash → PowerShell 5.1 干跑翻译）、`submit_command`、`get_command_status`、`list_jobs`；**不暴露任何远端批准接口**。
+- **三档权限模式**（`safebox bridge serve`）：
+  - `strict`（默认）：每条命令均需本机人工审批；
+  - `readonly-auto`（`--auto-approve-readonly`）：严格只读且低风险命令自动放行，写操作仍需人工批准；
+  - `yolo`（`--yolo`）：策略允许的命令自动执行，但策略黑名单中的高危/毁灭级命令（如格式化磁盘、删除根目录、读取 `.env`）仍硬拦截，且全程记录 `audit.jsonl`。
+- **仅监听回环与鉴权**：HTTP 模式只绑定 `127.0.0.1`，强制 Bearer 令牌（支持 `--rotate-token` 一键轮换）并校验 `Host` 与 `Origin`。
+- **本机交互审批台与原生桌面软件**：
+  - 命令行交互审批：`safebox bridge watch`（低风险按 `y` 一键放行，中高风险仍需输入 6 位校验码）；
+  - 原生桌面端：双击根目录 `install_local_bridge.bat` 安装 `.[gui]` 并在桌面生成 `SafeBox桥` 快捷方式（或运行 `safebox bridge gui`），单窗口集成模式切换、一键启停、临时隧道地址与掩码令牌复制、内嵌审批队列和可折叠日志，内置 **白瓷 / 暖纸 / 碧蓝** 三套浅色主题，不依赖浏览器。
 
 ## Windows 快速开始
 
@@ -229,3 +246,4 @@ Docker 容器和它的虚拟机共用一个 Linux 内核。它能挡住普通的
 - 单个文件超过 20 MB 不复制。
 - 账本会保存 AI 读过和写过的内容。数据在 `%USERPROFILE%\.safebox`，任务结束后原文件副本也留在那里，不需要时自己删。
 - v0.1.0 在真 Windows 11 上测过，发现的两个问题在 v0.1.1 里改了。v0.1.1 随后在真 Windows 11 上复测，这两个问题都已通过；当时还剩 1 条测试因为 Windows 换行差异失败，之后已改成按字节写入。
+- v0.2.0 的本地 MCP 桥（含 `--auto-approve-readonly`、`--yolo`、`--rotate-token`、`uname -a` 翻译与原生桌面端）已在真 Windows 11 上通过公网临时隧道实测打通。
