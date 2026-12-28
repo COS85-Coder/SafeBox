@@ -268,6 +268,9 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("task")
     rep.add_argument("--json", action="store_true")
     sub.add_parser("mcp-serve", help="启动 MCP（stdio）").add_argument("--task")
+    from .mcp_bridge import add_bridge_parser
+
+    add_bridge_parser(sub)
     return parser
 
 
@@ -291,6 +294,10 @@ def main(argv=None) -> int:
     try:
         if args.command == "replay":
             return cmd_replay(args)
+        if args.command == "bridge":
+            from .mcp_bridge import run_bridge_cli
+
+            return run_bridge_cli(args)
         gw = Gateway(Path(args.home))
         try:
             for task in gw.recover():

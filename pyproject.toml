@@ -13,10 +13,12 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff"]
+gui = ["customtkinter>=5.2.2"]
 
 [project.scripts]
 safebox = "safebox.cli:main"
 safebox-mcp = "safebox.mcp_server:main"
+safebox-bridge = "safebox.mcp_bridge:main"
 
 [tool.setuptools]
 packages = ["safebox"]
