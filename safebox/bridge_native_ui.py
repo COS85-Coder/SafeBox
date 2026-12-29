@@ -20,16 +20,19 @@ from pathlib import Path
 from .bridge_gui import (
     DEFAULT_PORT,
     SHIM_PORT,
+    TUNNEL_FAILED_LOG,
     build_cloudflared_argv,
     build_serve_argv,
     build_shim_argv,
     check_code_ok,
+    command_preview,
     default_workspace,
     enable_dpi_awareness,
     extract_tunnel_url,
     find_cloudflared,
     find_shim,
     hidden_process_kwargs,
+    local_mcp_url,
     mask_token,
     needs_check_code,
     port_listening,
@@ -38,7 +41,9 @@ from .bridge_gui import (
     redact,
     stop_processes,
     validate_port,
+    wait_for_shim,
 )
+from .bridge_gui import ask_check_code as ask_check_code_dialog
 from .errors import SafeBoxError
 from .mcp_bridge import LocalBridge, bridge_dir
 
@@ -211,6 +216,11 @@ class NativeBridgeApp:
         if self.use_ctk:
             w = ctk.CTkButton(parent, text=text, command=command, corner_radius=9, font=self.font(13, "bold"), **kw)
         else:
+            # Callers pass pixel sizes (customtkinter units); tk.Button width is in text units.
+            if "width" in kw:
+                kw["width"] = max(1, round(kw["width"] / 13))
+            if "height" in kw:
+                kw["height"] = max(1, round(kw["height"] / 24))
             w = self.tk.Button(
                 parent, text=text, command=command, font=self.font(12, "bold"), relief="flat", bd=0, **kw
             )
@@ -220,6 +230,8 @@ class NativeBridgeApp:
     def entry(self, parent, variable, **kw):
         if self.use_ctk:
             return ctk.CTkEntry(parent, textvariable=variable, corner_radius=8, font=self.font(12), **kw)
+        if "width" in kw:  # pixels -> text units
+            kw["width"] = max(1, round(kw["width"] / 8))
         return self.tk.Entry(parent, textvariable=variable, font=self.font(12), relief="flat", **kw)
 
     def segmented(self, parent, values, command):
@@ -286,9 +298,12 @@ class NativeBridgeApp:
         # actions
         actions = self.frame(self.container)
         actions.pack(fill="x", padx=14, pady=6)
-        self.start_btn = self.button(actions, "一键启动", self.start, kind="primary", height=42)
+        # CTk sizes height in pixels; a classic tk.Button sizes it in text lines, so 42 would make
+        # the buttons ~550 px tall and push the approval list (and its buttons) out of the window.
+        tall = {"height": 42} if self.use_ctk else {}
+        self.start_btn = self.button(actions, "一键启动", self.start, kind="primary", **tall)
         self.start_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self.stop_btn = self.button(actions, "一键停止", self.stop, kind="soft", height=42)
+        self.stop_btn = self.button(actions, "一键停止", self.stop, kind="soft", **tall)
         self.stop_btn.pack(side="left", fill="x", expand=True, padx=(6, 0))
         self._set_enabled(self.stop_btn, False)
         self.msg_var = tk.StringVar(value="")
@@ -614,6 +629,14 @@ class NativeBridgeApp:
                 self._ui(self.url_var.set, found)
         code = proc.wait()
         self.log(name, f"进程已退出，退出码 {code}")
+        if (
+            name == "cloudflared"
+            and self.children.get("cloudflared") is proc
+            and not self.url
+            and self.status != "已停止"
+        ):
+            self.log("gui", TUNNEL_FAILED_LOG)
+            self._ui(self._tunnel_failed)
         if name == "serve" and self.children.get("serve") is proc and self.status != "已停止":
             self._ui(self.stop)
 
@@ -633,12 +656,15 @@ class NativeBridgeApp:
             if shim is not None and not port_listening(SHIM_PORT):
                 self._spawn("shim", build_shim_argv(shim))
                 self.log("gui", f"已启动 quick_service_shim: {shim}")
+            if shim is not None and not wait_for_shim():
+                # cloudflared is still started: it reports its own error if the shim never came up.
+                self.log("gui", "shim 未启动")
             cloudflared = find_cloudflared()
             if cloudflared:
                 self._spawn("cloudflared", build_cloudflared_argv(cloudflared, port, shim is not None))
             else:
                 self.log("gui", "没有找到 cloudflared，只在本机 127.0.0.1 提供服务")
-                self.url = f"http://127.0.0.1:{port}/mcp"
+                self.url = local_mcp_url(port)
                 self._ui(self.url_var.set, self.url)
             if self.status == "启动中...":
                 self._ui(self.set_status, "运行中")
@@ -649,6 +675,13 @@ class NativeBridgeApp:
     def _start_failed(self, message: str) -> None:
         self.stop()
         self.msg(message)
+
+    def _tunnel_failed(self) -> None:
+        if self.status == "已停止" or self.url:
+            return
+        port = self.port_running or DEFAULT_PORT
+        self.url = local_mcp_url(port)
+        self.url_var.set(self.url)
 
     def stop(self) -> None:
         procs = list(self.children.values())
@@ -717,26 +750,40 @@ class NativeBridgeApp:
             padx=6,
         )
         badge._role = "badge"
-        badge.pack(side="left", padx=(8, 6), pady=6)
-        text = self.frame(frame, "card-inner")
-        text.pack(side="left", fill="x", expand=True)
-        preview = job["original_command"].replace("\n", " ")
-        cmd = self.label(text, preview[:80], 12)
-        cmd.pack(anchor="w")
-        sub = job["job_id"]
-        if job["translated_command"] != job["original_command"]:
-            sub += "  → " + job["translated_command"][:60]
-        ident = self.label(text, sub, 10, muted=True)
-        ident.pack(anchor="w")
+        # Buttons are packed first: pack allocates space in packing order, so a long command label
+        # packed first would take the whole row and squeeze the buttons to zero width in a
+        # non-maximized window.
         deny = self.button(frame, "驳回", lambda j=job: self.deny_job(j), kind="danger", width=52)
         deny.pack(side="right", padx=(4, 8))
         ok = self.button(frame, "批准", lambda j=job: self.approve_job(j), kind="primary", width=52)
         ok.pack(side="right", padx=4)
+        badge.pack(side="left", padx=(8, 6), pady=6)
+        text = self.frame(frame, "card-inner")
+        text.pack(side="left", fill="x", expand=True)
+        cmd = self.label(text, command_preview(job["original_command"]), 12, anchor="w", justify="left")
+        cmd.pack(anchor="w", fill="x")
+        sub = job["job_id"]
+        if job["translated_command"] != job["original_command"]:
+            sub += "  → " + command_preview(job["translated_command"], 60)
+        ident = self.label(text, sub, 10, muted=True, anchor="w", justify="left")
+        ident.pack(anchor="w", fill="x")
+        self._wrap_to_width(text, (cmd, ident))
         row = {"frame": frame, "text": text, "cmd": cmd, "ident": ident}
         self.job_rows[job["job_id"]] = row
         self._paint(frame, p)
         self._walk(frame, p)
         self._paint_row(row, p)
+
+    def _wrap_to_width(self, container, labels) -> None:
+        """Keep label wraplength in sync with the container width so text wraps instead of pushing."""
+
+        def on_configure(event):
+            width = max(int(event.width) - 6, 40)
+            for label in labels:
+                with contextlib.suppress(Exception):
+                    label.configure(wraplength=width)
+
+        container.bind("<Configure>", on_configure, add="+")
 
     def _paint_row(self, row, p) -> None:
         with contextlib.suppress(Exception):
@@ -832,56 +879,7 @@ class _TtkSegmented:
 
 def ask_check_code(app: NativeBridgeApp, job: dict) -> str | None:
     """Modal dialog asking for job_id[:6]. Returns None if cancelled."""
-    tk = app.tk
-    p = THEMES[app.theme]
-    dialog = tk.Toplevel(app.root)
-    dialog.title("确认批准")
-    dialog.configure(bg=p["card"])
-    dialog.transient(app.root)
-    dialog.resizable(False, False)
-    result: dict = {"value": None}
-    tk.Label(
-        dialog,
-        text=f"风险 {job['risk_level']}",
-        bg=p["card"],
-        fg=RISK_COLORS.get(job["risk_level"], p["text"]),
-        font=app.font(12, "bold"),
-    ).pack(anchor="w", padx=16, pady=(14, 4))
-    tk.Label(
-        dialog, text=f"命令: {job['original_command']}", bg=p["card"], fg=p["text"], wraplength=360, justify="left"
-    ).pack(anchor="w", padx=16)
-    tk.Label(
-        dialog, text=f"将执行: {job['translated_command']}", bg=p["card"], fg=p["muted"], wraplength=360, justify="left"
-    ).pack(anchor="w", padx=16, pady=(0, 8))
-    tk.Label(dialog, text=f"请输入校验码 {job['job_id'][:6]}：", bg=p["card"], fg=p["text"]).pack(anchor="w", padx=16)
-    value = tk.StringVar()
-    entry = tk.Entry(dialog, textvariable=value, font=app.font(12))
-    entry.pack(fill="x", padx=16, pady=6)
-    buttons = tk.Frame(dialog, bg=p["card"])
-    buttons.pack(fill="x", padx=16, pady=(4, 14))
-
-    def ok(_event=None):
-        result["value"] = value.get()
-        dialog.destroy()
-
-    def cancel(_event=None):
-        dialog.destroy()
-
-    tk.Button(buttons, text="取消", command=cancel, relief="flat", bg=p["field"], fg=p["text"]).pack(
-        side="right", padx=4
-    )
-    tk.Button(buttons, text="批准", command=ok, relief="flat", bg=p["primary"], fg="#ffffff").pack(side="right", padx=4)
-    entry.bind("<Return>", ok)
-    dialog.bind("<Escape>", cancel)
-    dialog.protocol("WM_DELETE_WINDOW", cancel)
-    dialog.update_idletasks()
-    x = app.root.winfo_rootx() + (app.root.winfo_width() - dialog.winfo_width()) // 2
-    y = app.root.winfo_rooty() + (app.root.winfo_height() - dialog.winfo_height()) // 3
-    dialog.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-    entry.focus_set()
-    dialog.grab_set()
-    app.root.wait_window(dialog)
-    return result["value"]
+    return ask_check_code_dialog(app.root, job, tk=app.tk, font=(app.family,), colors=THEMES[app.theme])
 
 
 def main() -> int:

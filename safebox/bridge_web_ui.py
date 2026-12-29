@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .bridge_gui import (
     SHIM_PORT,
+    TUNNEL_FAILED_LOG,
     build_cloudflared_argv,
     build_serve_argv,
     build_shim_argv,
@@ -36,6 +37,7 @@ from .bridge_gui import (
     find_cloudflared,
     find_shim,
     hidden_process_kwargs,
+    local_mcp_url,
     needs_check_code,
     port_listening,
     read_token,
@@ -43,6 +45,7 @@ from .bridge_gui import (
     redact,
     stop_processes,
     validate_port,
+    wait_for_shim,
 )
 from .errors import SafeBoxError
 from .mcp_bridge import PERMISSION_MODES, LocalBridge
@@ -135,6 +138,16 @@ class BridgeController:
                 self.url = url
         code = proc.wait()
         self.log(name, f"进程已退出，退出码 {code}")
+        if (
+            name == "cloudflared"
+            and self.children.get("cloudflared") is proc
+            and not self.url
+            and self.status != "stopped"
+        ):
+            self.log("gui", TUNNEL_FAILED_LOG)
+            with self.lock:
+                if self.status != "stopped" and not self.url and self.port:
+                    self.url = local_mcp_url(self.port)
         if name == "serve" and self.children.get("serve") is proc and self.status != "stopped":
             self.stop()
 
@@ -172,12 +185,15 @@ class BridgeController:
             if shim is not None and not port_listening(SHIM_PORT):
                 self._spawn("shim", build_shim_argv(shim))
                 self.log("gui", f"已启动 quick_service_shim: {shim}")
+            if shim is not None and not wait_for_shim():
+                # cloudflared is still started: it reports its own error if the shim never came up.
+                self.log("gui", "shim 未启动")
             cloudflared = find_cloudflared()
             if cloudflared:
                 self._spawn("cloudflared", build_cloudflared_argv(cloudflared, port, shim is not None))
             else:
                 self.log("gui", "没有找到 cloudflared，只在本机 127.0.0.1 提供服务")
-                self.url = f"http://127.0.0.1:{port}/mcp"
+                self.url = local_mcp_url(port)
             if self.status == "starting":
                 self.status = "running"
                 self.log("gui", "运行中")
@@ -500,9 +516,10 @@ HTML = r"""<!doctype html>
   .field .val { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 8px; background: var(--field); border: 1px solid var(--field-border); font-family: Consolas, "DejaVu Sans Mono", monospace; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sm { border: 0; background: var(--soft); color: var(--soft-fg); border-radius: 6px; padding: 5px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
   .label { width: 44px; color: var(--muted); font-size: 12px; flex: none; }
-  .job { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 9px; background: var(--field); border: 1px solid var(--field-border); margin-top: 6px; }
-  .job .cmd { flex: 1; min-width: 0; }
-  .job .cmd div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 9px; background: var(--field); border: 1px solid var(--field-border); margin-top: 6px; min-width: 0; }
+  .job .cmd { flex: 1 1 auto; min-width: 0; }
+  .job .cmd div { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 4.8em; overflow: auto; }
+  .job button.sm { flex: none; }
   .job .id { font-size: 11px; color: var(--muted); font-family: Consolas, monospace; }
   .risk { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; flex: none; }
   .risk.low { background: #e6f7ee; color: #137a47; }
@@ -512,9 +529,13 @@ HTML = r"""<!doctype html>
   pre { background: #0f172a; color: #dbeafe; border-radius: 8px; padding: 8px; font-size: 11.5px; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin-top: 8px; }
   .foot { display: flex; gap: 8px; }
   .msg { font-size: 12px; color: #b42318; min-height: 16px; }
-  dialog { border: 1px solid var(--border); border-radius: 12px; padding: 16px; background: var(--card); color: var(--fg); width: 88%; max-width: 420px; }
+  dialog { border: 1px solid var(--border); border-radius: 12px; padding: 16px; background: var(--card); color: var(--fg); width: 88%; max-width: 420px; max-height: 80vh; overflow: hidden; box-sizing: border-box; }
+  dialog[open] { display: flex; flex-direction: column; }
   dialog::backdrop { background: rgba(0,0,0,.25); }
-  dialog p { margin-bottom: 8px; word-break: break-all; }
+  dialog p { margin-bottom: 8px; word-break: break-all; flex: none; }
+  dialog pre.cmd { flex: 1 1 auto; min-height: 0; max-height: 50vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; margin: 0 0 8px; }
+  dialog input[type=text] { flex: none; }
+  dialog .actions { flex: none; }
 </style>
 </head>
 <body>
@@ -571,7 +592,9 @@ HTML = r"""<!doctype html>
 </div>
 
 <dialog id="codeDialog">
-  <p id="codeInfo"></p>
+  <p id="codeRisk"></p>
+  <pre class="cmd" id="codeInfo"></pre>
+  <p id="codePrompt"></p>
   <input type="text" id="codeInput" placeholder="输入 job_id 前 6 位" autocomplete="off">
   <div class="actions"><button class="btn ghost" id="codeCancel">取消</button><button class="btn primary" id="codeOk">批准</button></div>
 </dialog>
@@ -679,7 +702,10 @@ HTML = r"""<!doctype html>
   function askCode(j) {
     return new Promise(resolve => {
       const dlg = $("codeDialog");
-      $("codeInfo").textContent = "风险 " + j.risk_level + "：" + j.original_command + " → " + j.translated_command + "。请输入校验码 " + j.job_id.slice(0, 6);
+      $("codeRisk").textContent = "风险 " + j.risk_level;
+      $("codeInfo").textContent = "命令:\n" + j.original_command + "\n\n将执行:\n" + j.translated_command;
+      $("codeInfo").scrollTop = 0;
+      $("codePrompt").textContent = "请输入校验码 " + j.job_id.slice(0, 6);
       $("codeInput").value = "";
       const done = (v) => { dlg.close(); resolve(v); };
       $("codeOk").onclick = () => done($("codeInput").value);

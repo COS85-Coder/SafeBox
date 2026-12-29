@@ -24,6 +24,9 @@ from .errors import SafeBoxError
 from .mcp_bridge import PERMISSION_MODES, LocalBridge, bridge_dir, ensure_token
 
 TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+SHIM_WAIT_SECONDS = 10.0
+TUNNEL_FAILED_LOG = "隧道失败，仅本机可用"
+PREVIEW_CHARS = 72
 SHIM_PORT = 8790
 DEFAULT_PORT = 8765
 PREFERRED_WORKSPACE = "E:\\\u4f1a\u8bdd\\safebox_bridge_ws"
@@ -98,6 +101,44 @@ def port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.3) -> 
     with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
         sock.settimeout(timeout)
         return sock.connect_ex((host, port)) == 0
+
+
+def local_mcp_url(port: int) -> str:
+    """Address of the bridge on this machine, shown when no public tunnel is available."""
+    return f"http://127.0.0.1:{int(port)}/mcp"
+
+
+def wait_for_shim(timeout: float = SHIM_WAIT_SECONDS, interval: float = 0.2, listening=None, port: int | None = None) -> bool:
+    """Wait until quick_service_shim listens on its port (at most *timeout* seconds)."""
+    check = listening or port_listening
+    shim_port = SHIM_PORT if port is None else port
+    deadline = time.monotonic() + max(timeout, 0)
+    while True:
+        if check(shim_port):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def command_preview(text: str, limit: int = PREVIEW_CHARS) -> str:
+    """One-line, length-capped preview of a command for the pending list (full text is in the dialog)."""
+    flat = " ".join(str(text or "").split())
+    if len(flat) <= limit:
+        return flat
+    return flat[: max(limit - 1, 0)] + "…"
+
+
+def confirm_dialog_text(job: dict) -> str:
+    """Full original and translated command, shown in the scrollable confirmation dialog."""
+    return f"命令:\n{job.get('original_command', '')}\n\n将执行:\n{job.get('translated_command', '')}"
+
+
+def confirm_dialog_bounds(screen_w: int, screen_h: int) -> tuple[int, int]:
+    """(width, max height) of the confirmation dialog: never taller than 80% of the screen."""
+    width = max(320, min(560, int(screen_w * 0.9)))
+    height = max(220, int(screen_h * 0.8))
+    return width, height
 
 
 def windowless_python(executable: str = sys.executable) -> str:
@@ -215,8 +256,10 @@ class BridgeApp:
         self.children: dict[str, subprocess.Popen] = {}
         self.log_queue: queue.Queue = queue.Queue()
         self.token = ""
+        self.url = ""
         self.show_token = False
         self.status = "已停止"
+        self.port_running: int | None = None
         self.log_visible = False
         self.pending_signature = None
         self.busy_jobs: set[str] = set()
@@ -296,12 +339,14 @@ class BridgeApp:
         for col, title, width in (("risk", "风险", 70), ("job", "job_id", 120), ("command", "命令", 460)):
             self.tree.heading(col, text=title)
             self.tree.column(col, width=width, anchor="w")
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll = ttk.Scrollbar(pending, orient="vertical", command=self.tree.yview)
-        scroll.pack(side="left", fill="y")
-        self.tree.configure(yscrollcommand=scroll.set)
+        # Pack the buttons (and scrollbar) before the expanding tree: pack gives space in packing
+        # order, so a wide tree would otherwise squeeze them out of a narrow window.
         btns = ttk.Frame(pending)
-        btns.pack(side="left", fill="y", padx=8)
+        btns.pack(side="right", fill="y", padx=8)
+        scroll = ttk.Scrollbar(pending, orient="vertical", command=self.tree.yview)
+        scroll.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.configure(yscrollcommand=scroll.set)
         ttk.Button(btns, text="批准", command=self.approve_selected).pack(fill="x", pady=4)
         ttk.Button(btns, text="驳回", command=self.deny_selected).pack(fill="x", pady=4)
 
@@ -389,6 +434,8 @@ class BridgeApp:
         if port_listening(port):
             messagebox.showerror("SafeBox 本地桥", f"端口 {port} 已被占用，可能桥已经在运行。")
             return
+        self.port_running = port
+        self.url = ""
         self.set_status("启动中...")
         self.start_btn.configure(state="disabled")
         self.url_var.set("")
@@ -414,9 +461,18 @@ class BridgeApp:
             line = raw.decode("utf-8", "replace")
             self.log(name, line)
             if name == "cloudflared" and (url := extract_tunnel_url(line)):
+                self.url = url
                 self.root.after(0, self.url_var.set, url)
         code = proc.wait()
         self.log(name, f"进程已退出，退出码 {code}")
+        if (
+            name == "cloudflared"
+            and self.children.get("cloudflared") is proc
+            and not self.url
+            and self.status != "已停止"
+        ):
+            self.log("gui", TUNNEL_FAILED_LOG)
+            self.root.after(0, self._tunnel_failed)
         if name == "serve":
             self.root.after(0, self._serve_exited)
 
@@ -436,12 +492,16 @@ class BridgeApp:
             if shim is not None and not port_listening(SHIM_PORT):
                 self._spawn("shim", build_shim_argv(shim))
                 self.log("gui", f"已启动 quick_service_shim: {shim}")
+            if shim is not None and not wait_for_shim():
+                # cloudflared is still started: it reports its own error if the shim never came up.
+                self.log("gui", "shim 未启动")
             cloudflared = find_cloudflared()
             if cloudflared:
                 self._spawn("cloudflared", build_cloudflared_argv(cloudflared, port, use_shim))
             else:
                 self.log("gui", "没有找到 cloudflared，只在本机 127.0.0.1 提供服务")
-                self.root.after(0, self.url_var.set, f"http://127.0.0.1:{port}/mcp")
+                self.url = local_mcp_url(port)
+                self.root.after(0, self.url_var.set, self.url)
             self.root.after(0, self._started)
         except Exception as exc:
             self.log("gui", f"启动失败: {exc}")
@@ -461,6 +521,13 @@ class BridgeApp:
         if self.status != "已停止":
             self.stop()
 
+    def _tunnel_failed(self) -> None:
+        if self.status == "已停止" or self.url:
+            return
+        port = self.port_running or DEFAULT_PORT
+        self.url = local_mcp_url(port)
+        self.url_var.set(self.url)
+
     def stop(self) -> None:
         procs = list(self.children.values())
         self.children.clear()
@@ -469,6 +536,7 @@ class BridgeApp:
         self.set_status("已停止")
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
+        self.url = ""
         self.url_var.set("")
 
     def _stop_worker(self, procs) -> None:
@@ -503,8 +571,8 @@ class BridgeApp:
         selected = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         for job in jobs:
-            preview = job["original_command"].replace("\n", " ")
-            self.tree.insert("", "end", iid=job["job_id"], values=(job["risk_level"], job["job_id"], preview[:160]))
+            preview = command_preview(job["original_command"], 160)
+            self.tree.insert("", "end", iid=job["job_id"], values=(job["risk_level"], job["job_id"], preview))
         if selected and self.tree.exists(selected[0]):
             self.tree.selection_set(selected[0])
 
@@ -521,19 +589,14 @@ class BridgeApp:
             return None
 
     def approve_selected(self) -> None:
-        from tkinter import messagebox, simpledialog
+        from tkinter import messagebox
 
         job = self._selected_job()
         if job is None or job["job_id"] in self.busy_jobs:
             return
         typed = None
         if needs_check_code(job["risk_level"]):
-            typed = simpledialog.askstring(
-                "确认批准",
-                f"风险 {job['risk_level']}\n命令: {job['original_command']}\n将执行: {job['translated_command']}\n\n"
-                f"请输入校验码 {job['job_id'][:6]}：",
-                parent=self.root,
-            )
+            typed = ask_check_code(self.root, job, tk=self.tk)
             if typed is None:
                 return
         if not check_code_ok(job["job_id"], job["risk_level"], typed):
@@ -564,6 +627,129 @@ class BridgeApp:
                 self.pending_signature = None
 
         threading.Thread(target=work, daemon=True).start()
+
+
+def ask_check_code(root, job: dict, tk=None, font=None, colors: dict | None = None) -> str | None:
+    """Modal "确认批准" dialog asking for job_id[:6]. Returns None if cancelled.
+
+    The full command goes into a scrollable read-only text box and the dialog is capped at 80% of
+    the screen height, so the 取消/批准 buttons stay on screen even for very long scripts.
+    Escape or closing the window cancels.
+    """
+    if tk is None:
+        import tkinter as tk
+
+    c = {
+        "card": "#ffffff",
+        "field": "#f2f5fa",
+        "primary": "#1f6feb",
+        "text": "#1c222e",
+        "muted": "#647084",
+        "border": "#c9d1de",
+    }
+    c.update(colors or {})
+    risk_colors = {"low": "#137a47", "medium": "#8a5a00", "high": "#b42318"}
+    base_font = font or ("TkDefaultFont",)
+
+    def sized(size, weight="normal"):
+        if isinstance(base_font, tuple):
+            return (*base_font[:1], size, weight) if base_font != ("TkDefaultFont",) else ("TkDefaultFont", size, weight)
+        return base_font
+
+    dialog = tk.Toplevel(root)
+    dialog.title("确认批准")
+    dialog.configure(bg=c["card"])
+    dialog.transient(root)
+    result: dict = {"value": None}
+    width, max_h = confirm_dialog_bounds(dialog.winfo_screenwidth(), dialog.winfo_screenheight())
+
+    # Buttons first, pinned to the bottom, so they always get their space.
+    buttons = tk.Frame(dialog, bg=c["card"])
+    buttons.pack(side="bottom", fill="x", padx=16, pady=(4, 14))
+    entry_row = tk.Frame(dialog, bg=c["card"])
+    entry_row.pack(side="bottom", fill="x", padx=16, pady=(0, 2))
+    tk.Label(entry_row, text=f"请输入校验码 {job['job_id'][:6]}：", bg=c["card"], fg=c["text"], anchor="w").pack(
+        anchor="w"
+    )
+    value = tk.StringVar()
+    entry = tk.Entry(entry_row, textvariable=value, font=sized(12))
+    entry.pack(fill="x", pady=6)
+
+    risk = job.get("risk_level", "")
+    tk.Label(
+        dialog,
+        text=f"风险 {risk}",
+        bg=c["card"],
+        fg=risk_colors.get(risk, c["text"]),
+        font=sized(12, "bold"),
+    ).pack(side="top", anchor="w", padx=16, pady=(14, 4))
+
+    box = tk.Frame(dialog, bg=c["card"])
+    box.pack(side="top", fill="both", expand=True, padx=16, pady=(0, 8))
+    text = tk.Text(
+        box,
+        wrap="char",
+        height=8,
+        width=40,
+        font=sized(11),
+        bg=c["field"],
+        fg=c["text"],
+        relief="flat",
+        highlightthickness=1,
+        highlightbackground=c["border"],
+        padx=6,
+        pady=4,
+    )
+    scroll = tk.Scrollbar(box, orient="vertical", command=text.yview)
+    text.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
+    text.pack(side="left", fill="both", expand=True)
+    text.insert("1.0", confirm_dialog_text(job))
+    text.configure(state="disabled")
+
+    def ok(_event=None):
+        result["value"] = value.get()
+        dialog.destroy()
+        return "break"
+
+    def cancel(_event=None):
+        dialog.destroy()
+        return "break"
+
+    tk.Button(buttons, text="取消", command=cancel, relief="flat", bg=c["field"], fg=c["text"]).pack(
+        side="right", padx=4
+    )
+    tk.Button(buttons, text="批准", command=ok, relief="flat", bg=c["primary"], fg="#ffffff").pack(side="right", padx=4)
+    entry.bind("<Return>", ok)
+    # Bind on the dialog and on its children: the key goes to the focused widget (the entry).
+    for widget in (dialog, entry, text):
+        widget.bind("<Escape>", cancel)
+    dialog.protocol("WM_DELETE_WINDOW", cancel)
+
+    def wheel(event):
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            text.yview_scroll(-3, "units")
+        else:
+            text.yview_scroll(3, "units")
+        return "break"
+
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        text.bind(seq, wheel)
+
+    dialog.update_idletasks()
+    height = min(max(dialog.winfo_reqheight(), 260), max_h)
+    screen_w, screen_h = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
+    x = root.winfo_rootx() + (root.winfo_width() - width) // 2
+    y = root.winfo_rooty() + (root.winfo_height() - height) // 3
+    x = min(max(x, 0), max(screen_w - width, 0))
+    y = min(max(y, 0), max(screen_h - height - 40, 0))
+    dialog.geometry(f"{width}x{height}+{x}+{y}")
+    dialog.minsize(min(width, 320), min(height, 240))
+    dialog.maxsize(max(width, screen_w), max_h)
+    entry.focus_set()
+    dialog.grab_set()
+    root.wait_window(dialog)
+    return result["value"]
 
 
 def read_token_if_exists(home=None) -> str:
