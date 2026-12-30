@@ -288,7 +288,7 @@ def test_mcp_protocol_errors(bridge):
 
 
 def test_stdio_process_entrypoint_accepts_utf8_command(tmp_path):
-    command = "echo \\u4e2d\\u6587\\u6d4b\\u8bd5"
+    command = "echo \u4e2d\u6587\u6d4b\u8bd5"
     request = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -297,7 +297,7 @@ def test_stdio_process_entrypoint_accepts_utf8_command(tmp_path):
     }
     proc = subprocess.run(
         [sys.executable, "-m", "safebox.mcp_bridge", "--home", str(tmp_path / "home"), "serve"],
-        input=json.dumps(request, ensure_ascii=False) + "\\n",
+        input=json.dumps(request, ensure_ascii=False) + "\n",
         capture_output=True,
         text=True,
         encoding="utf-8",
