@@ -1,4 +1,4 @@
-# Creates ONE desktop shortcut "SafeBox桥.lnk" for the SafeBox Local MCP Bridge GUI app,
+﻿# Creates ONE desktop shortcut "SafeBox桥.lnk" for the SafeBox Local MCP Bridge GUI app,
 # and removes the old start/stop .bat files from the Desktop.
 # Run:  powershell -ExecutionPolicy Bypass -File .\create_desktop_app_shortcut.ps1
 $ErrorActionPreference = "Stop"
