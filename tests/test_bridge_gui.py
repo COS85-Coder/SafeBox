@@ -50,7 +50,7 @@ def test_serve_argv_all_modes_and_rotate():
 
 def test_serve_argv_is_accepted_by_cli():
     argv = g.build_serve_argv(8765, "ws", "readonly-auto", True)
-    proc = subprocess.run([sys.executable, *argv[1:], "--help"], capture_output=True, text=True, cwd=ROOT, timeout=30)
+    proc = subprocess.run([sys.executable, *argv[1:], "--help"], capture_output=True, text=True, encoding="utf-8", cwd=ROOT, timeout=30)
     assert proc.returncode == 0 and "--permission-mode" in proc.stdout
 
 
@@ -147,7 +147,7 @@ def test_port_listening():
 
 def test_cli_has_gui_action():
     proc = subprocess.run(
-        [sys.executable, "-m", "safebox", "bridge", "--help"], capture_output=True, text=True, cwd=ROOT, timeout=30
+        [sys.executable, "-m", "safebox", "bridge", "--help"], capture_output=True, text=True, encoding="utf-8", cwd=ROOT, timeout=30
     )
     assert "gui" in proc.stdout
 

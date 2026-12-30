@@ -197,14 +197,18 @@ def test_cli_approve_needs_terminal(bridge, tmp_path):
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=ROOT,
     )
     assert proc.returncode == 2 and "NEEDS_INTERACTIVE" in proc.stderr
+    if sys.platform == "win32":
+        assert "PowerShell" in proc.stderr and "cmd" in proc.stderr
     assert bridge.status({"job_id": view["job_id"]})["status"] == "pending_approval"
     deny = subprocess.run(
         [sys.executable, "-m", "safebox", "--home", str(tmp_path / "home"), "bridge", "deny", view["job_id"]],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=ROOT,
     )
     assert deny.returncode == 0
@@ -281,6 +285,29 @@ def test_mcp_protocol_errors(bridge):
     bad = call(server, "submit_command", {"command": "ls", "approve": True})
     assert bad["error_code"] == "INVALID_ARGS"
     assert call(server, "get_command_status", {"job_id": "../../x"})["error_code"] == "JOB_NOT_FOUND"
+
+
+def test_stdio_process_entrypoint_accepts_utf8_command(tmp_path):
+    command = "echo \\u4e2d\\u6587\\u6d4b\\u8bd5"
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "submit_command", "arguments": {"command": command, "target_os": "linux"}},
+    }
+    proc = subprocess.run(
+        [sys.executable, "-m", "safebox.mcp_bridge", "--home", str(tmp_path / "home"), "serve"],
+        input=json.dumps(request, ensure_ascii=False) + "\\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=ROOT,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    reply = json.loads(proc.stdout)
+    data = reply["result"]["structuredContent"]["data"]
+    assert data["original_command"] == command
 
 
 def test_stdio_process_entrypoint(tmp_path):
@@ -376,6 +403,7 @@ def test_http_cli_refuses_public_bind(tmp_path):
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=ROOT,
         timeout=30,
     )

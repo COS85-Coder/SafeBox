@@ -37,6 +37,7 @@ def cli(home, *args, stdin=None):
         stdin=None if stdin is not None else subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=ROOT,
         timeout=60,
     )
@@ -186,6 +187,7 @@ def test_stdio_serve_with_flag_auto_approves(tmp_path):
         input="".join(json.dumps(m) + "\n" for m in msgs),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=ROOT,
         timeout=60,
     )

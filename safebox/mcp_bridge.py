@@ -800,7 +800,20 @@ def add_bridge_parser(sub) -> None:
 
 
 def _interactive() -> bool:
-    return sys.stdin is not None and sys.stdin.isatty()
+    if sys.stdin is None:
+        return False
+    if os.name == "nt":
+        # MSVCRT considers the NUL character device a TTY; it is not a human console.
+        try:
+            import ctypes
+            import msvcrt
+
+            mode = ctypes.c_uint()
+            handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+            return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+        except (OSError, ValueError):
+            return False
+    return sys.stdin.isatty()
 
 
 # -- interactive approval console --------------------------------------------
@@ -1077,7 +1090,10 @@ def run_bridge_cli(args) -> int:
         return 0
     # approve: same rule as 'safebox approve' -- a person at a terminal, no --yes.
     if not _interactive():
-        raise SafeBoxError("NEEDS_INTERACTIVE", "批准只能由人在终端里完成")
+        message = "批准只能由人在终端里完成"
+        if os.name == "nt":
+            message += "；Windows Git Bash/mintty 不支持交互式批准，请改用 PowerShell 或 cmd"
+        raise SafeBoxError("NEEDS_INTERACTIVE", message)
     if job["status"] != "pending_approval":
         raise SafeBoxError("BAD_STATE", f"任务 {job['job_id']} 现在是 {job['status']}")
     out(clean(approval_summary(job)))

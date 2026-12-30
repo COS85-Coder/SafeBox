@@ -40,6 +40,7 @@ def serve(home, *flags, commands):
         input="".join(json.dumps(m) + "\n" for m in msgs),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=ROOT,
         timeout=60,
     )
@@ -122,6 +123,7 @@ def test_cli_conflicting_flags_fail_cleanly(tmp_path):
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             cwd=ROOT,
             timeout=30,
         )
