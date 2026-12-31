@@ -536,8 +536,11 @@ class Gateway:
 
     # -- verify ------------------------------------------------------------------
 
-    def verify(self, task_id: str) -> dict:
-        """Freeze the candidate, run the configured checks on a clean copy, record the verdict."""
+    def verify(self, task_id: str, *, spend_step: bool = False) -> dict:
+        """Freeze the candidate, run the configured checks on a clean copy, record the verdict.
+
+        spend_step is for agent-initiated runs; a human at the terminal is not charged.
+        """
         with self._lock(task_id):
             task = self._settle(task_id)
             self._expect(task, L.RUNNING)
@@ -546,6 +549,12 @@ class Gateway:
             view = self._collect(task, adapter, "candidate")
             if not view["diff"]["changes"] and not view["unsafe"]:
                 raise SafeBoxError("NO_CHANGES", "the sandbox matches the original; there is nothing to verify")
+            # Raises BUDGET_EXHAUSTED before any state change.
+            seq = (
+                self.ledger.begin_call(task_id, "safebox_commit", {"tree_hash": view["tree_hash"]})
+                if spend_step
+                else None
+            )
             self.ledger.save_snapshot(task_id, "candidate", view["tree_hash"], view["files"])
             self.ledger.transition(task_id, L.VERIFYING, "checks started")
             if view["unsafe"]:
@@ -557,6 +566,11 @@ class Gateway:
                     adapter, self._ref(task_id) + "-verify", self._dir(task_id, "candidate"), task["config"]["checks"]
                 )
             self.ledger.finish_verification(task_id, view["tree_hash"], verdict, report)
+            if seq is not None:
+                # Closes the intent so _settle does not take it for interrupted work.
+                self.ledger.append_event(
+                    task_id, "verify_done", tool="safebox_commit", ref_seq=seq, ok=verdict == "PASS"
+                )
             return {
                 "verdict": verdict,
                 "tree_hash": view["tree_hash"],

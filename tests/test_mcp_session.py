@@ -127,21 +127,22 @@ def test_workspace_session_run_diff_commit_needs_a_human(home, project, monkeypa
         handshake(session)
         agent_changes(None, session, project)
         commit = session.call("safebox_commit")
-        assert not commit["ok"] and commit["error_code"] == "HUMAN_APPROVAL_REQUIRED"
+        assert commit["ok"] and commit["error_code"] is None, commit
         assert commit["data"]["committed"] is False
-        assert commit["data"]["pending"]["deleted"] == ["old.txt"]
+        assert commit["data"]["verdict"] == "PASS"
+        assert commit["data"]["state"] == "AWAITING_APPROVAL"
+        assert {"path": "old.txt", "action": "deleted"} in commit["data"]["changes"]
         assert "safebox approve" in commit["diagnostics"]
         assert snapshot(project) == before
     finally:
         session.close()
 
-    # The human side still works afterwards: verify, then approve in a terminal.
+    # The human side still works afterwards: approve directly in a terminal, without a separate verify.
     from safebox import cli
 
     gw = Gateway(home)
     task = gw.ledger.list_tasks()[0]["id"]
     gw.close()
-    assert cli.main(["--home", str(home), "verify", task]) == 0
     monkeypatch.setattr(cli, "_interactive", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt: prompt.split("输入 ")[1][:8])
     assert cli.main(["--home", str(home), "approve", task]) == 0

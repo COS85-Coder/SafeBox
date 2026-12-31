@@ -17,7 +17,8 @@
 ```text
 你的项目 ──过滤密钥──▶ 原始副本 ──▶ 沙箱 ◀── AI（MCP，6 个工具）
                                       │
-                         safebox verify：导出改动，在全新沙箱里跑测试
+        safebox_commit（AI 发起）或 safebox verify（你发起）：导出改动，在全新沙箱里跑测试
+                         FAIL：报告退回给 AI，它接着改
                                       │ PASS
                          safebox approve：你看 diff，输入校验码
                                       │ 再查一遍原文件有没有被你改过
@@ -90,7 +91,7 @@ safebox init D:\my-project --adapter local --check "python-test tests -q"
 ```powershell
 safebox status        # 看任务
 safebox diff          # 看 AI 改了什么
-safebox verify        # 跑验收
+safebox verify        # 跑验收（AI 调 safebox_commit 时已经自动跑过，这步可省；你在终端跑不扣步数）
 safebox approve       # 看 diff，输入 8 位校验码后写回
 safebox rollback      # 不要了，丢掉沙箱
 safebox resume        # 验收后还想让 AI 接着改，或者任务中断过
@@ -110,9 +111,9 @@ safebox replay <任务ID>   # 离线回放
 | `safebox_run` | 在沙箱副本里跑预设命令，返回 stdout/stderr 和目前的文件改动摘要 |
 | `safebox_diff` | 查看还没写回的文件改动 |
 | `safebox_rollback` | 丢掉这个会话。原项目保持原样 |
-| `safebox_commit` | **不会写回。** 返回待写回的改动，并提示由人在终端运行 `safebox verify` 和 `safebox approve` |
+| `safebox_commit` | **不会写回。** 在全新沙箱里跑一遍验收：失败就把报告退回给 AI 接着改；通过就提示由人在终端运行 `safebox approve`。每次实际跑验收扣 1 步 |
 
-AI 仍然没有提交权限。`safebox_commit` 被调用时，宿主项目一个字节都不会变。
+AI 可以发起验收，但仍然没有批准和写回权限。`safebox_commit` 被调用时，宿主项目一个字节都不会变；写回只能由人运行 `safebox approve`、看完 diff 并输入校验码。
 
 Cursor（[MCP 文档](https://cursor.com/docs/context/mcp)），项目里的 `.cursor/mcp.json`：
 

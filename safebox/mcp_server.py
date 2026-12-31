@@ -1,11 +1,11 @@
 """MCP server over stdio: newline-delimited JSON-RPC 2.0, standard library only.
 
-Verify and approve are deliberately not tools. The agent can ask for a diff; only a human
-at a terminal can start verification or let changes out.
+The agent can start verification with safebox_commit. Approval is deliberately not a tool: only a
+human at a terminal can approve and let changes out.
 
 Besides the six original tools, four session tools are offered: safebox_run, safebox_diff,
-safebox_rollback and safebox_commit. safebox_commit never writes the host: it reports what
-would be written and points to 'safebox verify' and 'safebox approve'.
+safebox_rollback and safebox_commit. safebox_commit never writes the host: it verifies the changes
+and, on PASS, points to 'safebox approve'.
 
 'python -m safebox.mcp_server' (or the 'safebox-mcp' script) starts this server. With
 --workspace it opens a session on that folder first, so a client can plug it in directly.
@@ -128,11 +128,10 @@ SESSION_TOOLS = [
     ),
     _tool(
         "safebox_commit",
-        "Ask to write the sandbox changes to the host workspace. This never writes anything: SafeBox only "
-        "lets changes out after a person runs 'safebox verify' and 'safebox approve' in a terminal. "
-        "The reply lists the pending changes and says so.",
+        "Verify the sandbox changes on a clean copy. This never writes to the host. On FAIL you get the report "
+        "and can keep editing; on PASS a person has to run 'safebox approve' in a terminal.",
         {},
-        readOnlyHint=True,
+        destructiveHint=False,
     ),
 ]
 SESSION_NAMES = frozenset(t["name"] for t in SESSION_TOOLS)
@@ -140,8 +139,8 @@ SESSION_NAMES = frozenset(t["name"] for t in SESSION_TOOLS)
 INSTRUCTIONS = (
     "You are working on an isolated copy of the user's project. Every call returns "
     "{ok, error_code, data, diagnostics, remaining_steps}; each call costs one step. "
-    "When the work is done, tell the user to run 'safebox verify' and then 'safebox approve'. "
-    "You cannot commit yourself."
+    "When the work is done, call safebox_commit to verify it. If verification passes, tell the user to run "
+    "'safebox approve'. You cannot approve or write to the host yourself."
 )
 
 
@@ -265,26 +264,49 @@ class McpServer:
         return self._record("safebox_rollback", {}, envelope)
 
     def _session_commit(self) -> dict:
-        task = self.gateway.ledger.get_task(self.task_id)
+        approve = f"safebox approve {self.task_id}"
         try:
-            view = self.gateway.peek_diff(self.task_id)
-            pending = {**self._summary_view(view), "patch": view["diff"]["text"][:8192]}
+            if self.gateway.ledger.get_task(self.task_id)["state"] == L.AWAITING_APPROVAL:
+                # Already verified: verify() only accepts RUNNING, so re-check the candidate instead.
+                view = self.gateway.review(self.task_id)
+                result = {"verdict": "PASS", "tree_hash": view["tree_hash"], "changes": view["diff"]["changes"]}
+                extra = {"conflicts": view["conflicts"], "unsafe_host_paths": view["unsafe_host_paths"]}
+            else:
+                result = self.gateway.verify(self.task_id, spend_step=True)
+                extra = {"report": _short_report(result["report"])}
         except SafeBoxError:
-            pending = None
+            raise  # session_tool turns it into an envelope (NO_CHANGES, BUSY, INVALID_STATE, ...)
+        except Exception as exc:
+            envelope = self._envelope(False, "INTERNAL_ERROR", None, f"{type(exc).__name__}: {exc}")
+            return self._record("safebox_commit", {}, envelope)
+
+        verdict = result["verdict"]
         data = {
             "committed": False,
             "task_id": self.task_id,
-            "state": task["state"],
-            "pending": pending,
-            "next": [f"safebox verify {self.task_id}", f"safebox approve {self.task_id}"],
+            "state": self.gateway.ledger.get_task(self.task_id)["state"],
+            "verdict": verdict,
+            "tree_hash": result["tree_hash"],
+            "changes": [{"path": c["path"], "action": c["action"]} for c in result["changes"]],
+            **extra,
         }
-        envelope = self._envelope(
-            False,
-            "HUMAN_APPROVAL_REQUIRED",
-            data,
-            "Nothing was written. An MCP client cannot commit: a person has to run 'safebox verify' and then "
-            "'safebox approve' in a terminal, read the diff and type the check code.",
-        )
+        if verdict == "PASS":
+            data["next"] = [approve]
+            envelope = self._envelope(
+                True, None, data,
+                f"Verification passed. Nothing was written yet: ask the user to run '{approve}' in a terminal.",
+            )
+        elif verdict == "FAIL":
+            envelope = self._envelope(
+                False, "VERIFICATION_FAIL", data,
+                "Verification failed and nothing was written. The task is RUNNING again: "
+                "read data.report, fix the problem, then call safebox_commit again.",
+            )
+        else:
+            envelope = self._envelope(
+                False, "VERIFICATION_ERROR", data,
+                "The checks could not run, so this is not a pass. Tell the user what data.report.error says.",
+            )
         return self._record("safebox_commit", {}, envelope)
 
     @staticmethod
@@ -323,6 +345,22 @@ class McpServer:
             if reply is not None:
                 writer.write(json.dumps(reply, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
                 writer.flush()
+
+
+REPORT_TAIL = 4000
+
+
+def _short_report(report: dict) -> dict:
+    """Keep the end of each output stream; the ledger still has the full report."""
+    checks = []
+    for check in report.get("checks", []):
+        item = dict(check)
+        for stream in ("stdout", "stderr"):
+            if len(item.get(stream) or "") > REPORT_TAIL:
+                item[stream] = item[stream][-REPORT_TAIL:]
+                item["truncated"] = True
+        checks.append(item)
+    return {**report, "checks": checks}
 
 
 def _error(request_id, code: int, message: str) -> dict:
@@ -413,7 +451,7 @@ def main(argv=None) -> int:
                 file=sys.stderr,
             )
         print(
-            f"safebox-mcp: changes reach the project only after 'safebox verify {task_id}' and 'safebox approve {task_id}'",
+            f"safebox-mcp: the AI can start verification with safebox_commit; changes reach the project only after a human runs 'safebox approve {task_id}'",
             file=sys.stderr,
         )
         McpServer(gw, task_id).serve()
