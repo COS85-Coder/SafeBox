@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import requires_bash
 
 from safebox.bridge_translator import is_strictly_readonly, translate_command
 from safebox.mcp_bridge import (
@@ -123,10 +124,12 @@ def test_strictly_readonly_rejects(command):
 # -- auto-approve flag -------------------------------------------------------
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_auto_approve_off_by_default(bridge):
     assert bridge.submit({"command": "ls", "target_os": "linux"})["status"] == "pending_approval"
 
 
+@requires_bash
 def test_auto_approve_flag_runs_only_strict_low_readonly(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -167,6 +170,7 @@ def test_serve_flag_is_local_only(tmp_path):
     assert names == {"translate_command", "submit_command", "get_command_status", "list_jobs"}
 
 
+@requires_bash
 def test_stdio_serve_with_flag_auto_approves(tmp_path):
     msgs = [
         {
@@ -205,6 +209,7 @@ def run_watch(bridge, lines, monkeypatch):
     return watch_console(bridge, poll=0.01)
 
 
+@requires_bash
 def test_watch_low_risk_single_y(bridge, monkeypatch):
     job = bridge.submit({"command": "echo low-ok", "target_os": "linux"})
     assert run_watch(bridge, "y\nq\n", monkeypatch) == 0
@@ -213,6 +218,7 @@ def test_watch_low_risk_single_y(bridge, monkeypatch):
     assert done["decided_by"] == "local-human:watch"
 
 
+@requires_bash
 def test_watch_numbered_approve_and_deny(bridge, monkeypatch):
     first = bridge.submit({"command": "echo one", "target_os": "linux"})
     second = bridge.submit({"command": "echo two > two.txt", "target_os": "linux"})
@@ -224,6 +230,7 @@ def test_watch_numbered_approve_and_deny(bridge, monkeypatch):
     assert not (bridge.workspace / "two.txt").exists()
 
 
+@requires_bash
 def test_watch_number_alone_approves_low(bridge, monkeypatch):
     a = bridge.submit({"command": "echo a", "target_os": "linux"})
     b = bridge.submit({"command": "echo b", "target_os": "linux"})
@@ -234,6 +241,7 @@ def test_watch_number_alone_approves_low(bridge, monkeypatch):
     assert bridge.status({"job_id": a["job_id"]})["status"] == "completed"
 
 
+@requires_bash
 def test_watch_medium_requires_check_code(bridge, monkeypatch):
     job = bridge.submit({"command": "echo m > m.txt", "target_os": "linux"})
     assert job["risk_level"] == "medium"
@@ -245,12 +253,14 @@ def test_watch_medium_requires_check_code(bridge, monkeypatch):
     assert bridge.status({"job_id": job["job_id"]})["status"] == "completed"
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_watch_render_lists_numbers(bridge):
     bridge.submit({"command": "echo a", "target_os": "linux"})
     text = render_pending(pending_jobs(bridge))
     assert "[1]" in text and "low" in text and "echo a" in text
 
 
+@requires_bash
 def test_watch_cli_piped(bridge, tmp_path):
     job = bridge.submit({"command": "echo piped", "target_os": "linux"})
     proc = cli(tmp_path / "home", "watch", stdin="y\nq\n")
@@ -302,6 +312,7 @@ needs_pty = pytest.mark.skipif(os.name == "nt", reason="pty is Unix-only")
 
 
 @needs_pty
+@requires_bash
 def test_approve_low_accepts_y_or_code(bridge, tmp_path):
     a = bridge.submit({"command": "echo ya", "target_os": "linux"})
     code, _ = approve_pty(tmp_path / "home", a["job_id"], "y")
@@ -312,6 +323,7 @@ def test_approve_low_accepts_y_or_code(bridge, tmp_path):
 
 
 @needs_pty
+@requires_bash
 def test_approve_medium_rejects_y(bridge, tmp_path):
     job = bridge.submit({"command": "echo m > m.txt", "target_os": "linux"})
     code, _ = approve_pty(tmp_path / "home", job["job_id"], "y")
@@ -320,6 +332,7 @@ def test_approve_medium_rejects_y(bridge, tmp_path):
     assert not (bridge.workspace / "m.txt").exists()
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_approve_noninteractive_eof_refuses(bridge, tmp_path):
     job = bridge.submit({"command": "echo eof", "target_os": "linux"})
     proc = cli(tmp_path / "home", "approve", job["job_id"], stdin="y\n")

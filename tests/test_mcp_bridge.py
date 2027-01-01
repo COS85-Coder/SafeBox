@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from conftest import requires_bash
 
 from safebox.bridge_translator import translate_command
 from safebox.errors import SafeBoxError
@@ -121,6 +122,7 @@ def test_read_only_detection():
 # -- policy and approval gate ------------------------------------------------
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_submit_queues_and_never_executes(bridge):
     marker = bridge.workspace / "ran.txt"
     view = bridge.submit({"command": "echo hi > ran.txt", "target_os": "linux"})
@@ -139,6 +141,7 @@ def test_policy_rejects_blocked(bridge):
     assert bridge.translate({"command": "cat .env"})["policy"]["decision"] == "reject"
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_execute_without_approval_refused(bridge):
     view = bridge.submit({"command": "echo hi", "target_os": "linux"})
     with pytest.raises(SafeBoxError) as info:
@@ -146,6 +149,7 @@ def test_execute_without_approval_refused(bridge):
     assert info.value.code == "NOT_APPROVED"
 
 
+@requires_bash
 def test_approve_runs_and_records_output(bridge):
     view = bridge.submit({"command": "echo bridge-ok", "target_os": "linux"})
     done = bridge.approve(view["job_id"])
@@ -158,6 +162,7 @@ def test_approve_runs_and_records_output(bridge):
         bridge.approve(view["job_id"])
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_deny_never_runs(bridge):
     view = bridge.submit({"command": "echo no > denied.txt", "target_os": "linux"})
     denied = bridge.deny(view["job_id"])
@@ -167,6 +172,7 @@ def test_deny_never_runs(bridge):
         bridge.approve(view["job_id"])
 
 
+@requires_bash
 def test_failed_command_status(bridge):
     view = bridge.submit({"command": "exit 3", "target_os": "linux"})
     done = bridge.approve(view["job_id"])
@@ -179,6 +185,7 @@ def test_cwd_cannot_escape_workspace(bridge):
             bridge.submit({"command": "ls", "cwd": cwd})
 
 
+@requires_bash
 def test_readonly_auto_approve_only_when_enabled(bridge, tmp_path):
     assert bridge.submit({"command": "echo ro", "target_os": "linux"})["status"] == "pending_approval"
     (bridge.root / "config.json").write_text(json.dumps({"auto_approve_readonly": True}), encoding="utf-8")
@@ -190,6 +197,7 @@ def test_readonly_auto_approve_only_when_enabled(bridge, tmp_path):
         relaxed.submit({"command": "cat .env", "target_os": "linux"})
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_cli_approve_needs_terminal(bridge, tmp_path):
     view = bridge.submit({"command": "echo cli", "target_os": "linux"})
     proc = subprocess.run(
@@ -218,6 +226,7 @@ def test_cli_approve_needs_terminal(bridge, tmp_path):
 # -- MCP lifecycle -----------------------------------------------------------
 
 
+@requires_bash
 def test_mcp_full_lifecycle_stdio(tmp_path):
     home = tmp_path / "home"
     ws = tmp_path / "ws"
@@ -287,6 +296,7 @@ def test_mcp_protocol_errors(bridge):
     assert call(server, "get_command_status", {"job_id": "../../x"})["error_code"] == "JOB_NOT_FOUND"
 
 
+@pytest.mark.usefixtures("bash_on_child_path")
 def test_stdio_process_entrypoint_accepts_utf8_command(tmp_path):
     command = "echo \u4e2d\u6587\u6d4b\u8bd5"
     request = {
@@ -364,6 +374,7 @@ def test_http_loopback_only(bridge):
         make_http_server(BridgeMcpServer(bridge), "127.0.0.1", 0, "")
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_http_requires_token_and_serves_mcp(http):
     base, token, httpd = http
     assert httpd.server_address[0] == "127.0.0.1"

@@ -66,7 +66,12 @@ def _tool(name: str, description: str, properties: dict, required=(), **hints) -
 
 _COMMAND = {"type": "string", "minLength": 1, "maxLength": MAX_COMMAND_CHARS, "description": "Shell command"}
 _SOURCE = {"type": "string", "enum": ["linux", "auto", "windows"], "default": "auto"}
-_TARGET = {"type": "string", "enum": ["windows", "linux"], "description": "Default: windows on Windows, else linux"}
+_TARGET = {
+    "type": "string",
+    "enum": ["windows", "linux"],
+    "description": "Default: windows on Windows, else linux. linux needs bash on this machine; "
+    "on Windows without bash use windows",
+}
 
 BRIDGE_TOOLS = [
     _tool(
@@ -308,6 +313,15 @@ class LocalBridge:
                 "rejected", client=client, command=check["original_command"], reasons=check["policy"]["reasons"]
             )
             raise SafeBoxError("POLICY_REJECTED", "SafeBox 策略拒绝了这条命令，没有排队", check)
+        # Windows without bash cannot run a linux-target command later, so refuse it before queueing
+        # instead of failing after the person approved it. Never re-target it to PowerShell.
+        if _bash_missing_for(check["target_os"]):
+            self.store.audit("rejected", client=client, command=check["original_command"], reasons=["BASH_MISSING"])
+            raise SafeBoxError(
+                "BASH_MISSING",
+                "本机找不到 bash，无法执行 target_os 为 linux 的命令，没有排队。"
+                '请把 target_os 改为 "windows" 重新提交（命令会被翻译成 PowerShell）。',
+            )
 
         now = _now()
         job = {
@@ -447,8 +461,20 @@ def execution_argv(command: str, target_os: str) -> list[str]:
         return [
             exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", prefix + command,
         ]  # fmt: skip
-    bash = shutil.which("bash") or "/bin/sh"
-    return [bash, "-c", command]
+    bash = shutil.which("bash")
+    if bash:
+        return [bash, "-c", command]
+    if os.name == "nt":
+        # Windows has no /bin/sh. Report it; never run the approved linux command through PowerShell.
+        raise SafeBoxError(
+            "BASH_MISSING", '这台 Windows 上找不到 bash，无法执行 linux 命令。请改用 target_os "windows"'
+        )
+    return ["/bin/sh", "-c", command]
+
+
+def _bash_missing_for(target_os: str) -> bool:
+    """True when a linux-target command cannot run on this machine: Windows with no bash on PATH."""
+    return os.name == "nt" and target_os == "linux" and shutil.which("bash") is None
 
 
 def public_job(job: dict) -> dict:

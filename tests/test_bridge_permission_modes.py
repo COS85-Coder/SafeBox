@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import requires_bash
 
 from safebox.errors import SafeBoxError
 from safebox.mcp_bridge import BRIDGE_TOOLS, YOLO_WARNING, LocalBridge
@@ -48,6 +49,7 @@ def serve(home, *flags, commands):
     return proc, replies
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_default_is_strict(tmp_path):
     bridge = make(tmp_path)
     assert bridge.permission_mode == "strict"
@@ -55,6 +57,7 @@ def test_default_is_strict(tmp_path):
     assert bridge.submit({"command": "echo x > f.txt", "target_os": "linux"})["status"] == "pending_approval"
 
 
+@requires_bash
 def test_readonly_auto_mode(tmp_path):
     bridge = make(tmp_path, "readonly-auto")
     done = bridge.submit({"command": "whoami", "target_os": "linux"})
@@ -63,6 +66,7 @@ def test_readonly_auto_mode(tmp_path):
     assert bridge.submit({"command": "rm -rf build", "target_os": "linux"})["status"] == "pending_approval"
 
 
+@requires_bash
 def test_yolo_runs_allowed_commands_including_medium_and_high(tmp_path):
     bridge = make(tmp_path, "yolo")
     low = bridge.submit({"command": "whoami", "target_os": "linux"})
@@ -94,6 +98,7 @@ def test_invalid_mode_rejected(tmp_path):
         make(tmp_path, "anything")
 
 
+@requires_bash
 def test_cli_modes_and_aliases(tmp_path):
     _, strict = serve(tmp_path / "s", commands=["whoami"])
     assert strict[0]["data"]["status"] == "pending_approval"

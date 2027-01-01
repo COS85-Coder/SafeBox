@@ -111,3 +111,44 @@ def symlink(link, target, directory=False):
         os.symlink(target, link, target_is_directory=directory)
     except OSError:
         pytest.skip("creating symlinks is not permitted here (Windows needs developer mode)")
+
+
+# -- local bridge: linux-target commands need bash on Windows ------------------
+
+requires_bash = pytest.mark.skipif(
+    os.name == "nt" and shutil.which("bash") is None,
+    reason="Windows without bash cannot execute linux-target commands (elsewhere /bin/sh is used)",
+)
+
+
+@pytest.fixture
+def pretend_bash(monkeypatch):
+    """Make the bridge believe bash exists, for tests that only submit linux commands and never run them.
+
+    Only affects this process: a bridge started as a subprocess still sees the real PATH.
+    """
+    import safebox.mcp_bridge as mcp_bridge
+
+    real_which = shutil.which
+
+    def fake_which(cmd, *args, **kwargs):
+        if cmd == "bash":
+            return "/fake/bin/bash"
+        return real_which(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(mcp_bridge.shutil, "which", fake_which)
+
+
+@pytest.fixture
+def bash_on_child_path(tmp_path, monkeypatch):
+    """Put a placeholder 'bash' on PATH so bridge subprocesses see bash as installed.
+
+    Only for subprocess tests that submit linux commands without executing them.
+    """
+    bindir = tmp_path / "fake-bash-bin"
+    bindir.mkdir()
+    for name in ("bash", "bash.exe"):
+        stub = bindir / name
+        stub.write_text("")
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))

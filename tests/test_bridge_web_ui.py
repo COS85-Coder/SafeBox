@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 
 import pytest
+from conftest import requires_bash
 
 from safebox.bridge_web_ui import (
     HTML,
@@ -116,6 +117,7 @@ def test_state_and_logs_do_not_leak_token(ui):
     assert set(data) >= {"status", "port", "url", "token", "pending", "logs"}
 
 
+@requires_bash
 def test_approve_low_one_click_and_deny(ui):
     client, controller, *_ = ui
     low = submit(controller, "echo low-web")
@@ -130,6 +132,7 @@ def test_approve_low_one_click_and_deny(ui):
     assert controller.bridge.store.load(other["job_id"])["decided_by"] == "local-human"
 
 
+@requires_bash
 def test_approve_medium_high_need_check_code(ui):
     client, controller, *_ = ui
     medium = submit(controller, "echo m > m.txt")
@@ -149,6 +152,7 @@ def test_approve_medium_high_need_check_code(ui):
     assert controller.bridge.store.load(high["job_id"])["status"] == "pending_approval"
 
 
+@pytest.mark.usefixtures("pretend_bash")
 def test_state_lists_pending(ui):
     client, controller, *_ = ui
     job = submit(controller, "echo pending")
